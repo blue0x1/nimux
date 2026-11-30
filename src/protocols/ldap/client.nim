@@ -3719,7 +3719,7 @@ proc probeLdap*(host: string; port, timeoutMs: int;
       let deletedBase = "CN=Deleted Objects," & baseDn
       let deletedReq = buildSearchRequestWithControls(deletedBase, 2,
         filterEquality("isDeleted", "TRUE"),
-        @["cn", "lastKnownParent", "objectClass", "whenChanged", "isDeleted", "distinguishedName"],
+        @["cn", "lastKnownParent", "objectClass", "whenChanged", "isDeleted", "distinguishedName", "description", "sAMAccountName"],
         buildShowDeletedControl(), sizeLimit = perQueryLimit, messageId = messageId)
       if await gssSend(deletedReq):
         for raw in await gssRecvAll():
