@@ -1508,7 +1508,7 @@ proc requestTgsHash*(kdc, realm, domain, clientUser, password, ntlmHash, spn, se
       delEnv("KRB5_CONFIG")
 
 proc requestTgsHashFromCcache*(kdc, realm, domain, inCcache, spn, serviceUser: string;
-                               timeoutMs = 5000): KerberoastResult =
+                               timeoutMs = 5000; krb5ConfigPath = ""): KerberoastResult =
   result = KerberoastResult(user: serviceUser, realm: realm.toUpperAscii(), spn: spn)
   if inCcache.len == 0:
     result.message = "Kerberoast from ccache requires --ccache"
@@ -1520,8 +1520,11 @@ proc requestTgsHashFromCcache*(kdc, realm, domain, inCcache, spn, serviceUser: s
     result.message = "Kerberoast from ccache requires --user <service-account>"
     return
 
-  let cfgPath = getTempDir() / ("nimux-krb5-" & $getCurrentProcessId() & "-" & $epochTime().int & ".conf")
-  writeFile(cfgPath, buildKrb5Config(realm, domain, kdc))
+  let cfgPath =
+    if krb5ConfigPath.len > 0: krb5ConfigPath
+    else: getTempDir() / ("nimux-krb5-" & $getCurrentProcessId() & "-" & $epochTime().int & ".conf")
+  if krb5ConfigPath.len == 0:
+    writeFile(cfgPath, buildKrb5Config(realm, domain, kdc))
   let oldConfig = if existsEnv("KRB5_CONFIG"): getEnv("KRB5_CONFIG") else: ""
   let hadOldConfig = existsEnv("KRB5_CONFIG")
   putEnv("KRB5_CONFIG", cfgPath)
@@ -1578,8 +1581,9 @@ proc requestTgsHashFromCcache*(kdc, realm, domain, inCcache, spn, serviceUser: s
       if client != nil: krb5_free_principal(ctx, client)
       if server != nil: krb5_free_principal(ctx, server)
       krb5_free_context(ctx)
-    try: removeFile(cfgPath)
-    except CatchableError: discard
+    if krb5ConfigPath.len == 0:
+      try: removeFile(cfgPath)
+      except CatchableError: discard
     if hadOldConfig:
       putEnv("KRB5_CONFIG", oldConfig)
     else:

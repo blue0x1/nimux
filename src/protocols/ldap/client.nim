@@ -1000,7 +1000,8 @@ proc decodeBindDn(name, password, domain: string): string =
   name
 
 proc ntlmSaslBind(socket: AsyncSocket; username, password, ntlmHash, domain: string;
-                  messageId, timeoutMs: int): Future[tuple[code: int, diagnostic: string, nextMessageId: int]] {.async.} =
+                  messageId, timeoutMs: int;
+                  forceAuthDomain = false): Future[tuple[code: int, diagnostic: string, nextMessageId: int]] {.async.} =
   var nextId = messageId
   let type1 = buildLdapNtlmType1(domain, "")
   let initResp = await sendLdap(socket,
@@ -1019,7 +1020,8 @@ proc ntlmSaslBind(socket: AsyncSocket; username, password, ntlmHash, domain: str
 
   inc nextId
   let authDomain =
-    if challenge.netbiosDomain.len > 0: challenge.netbiosDomain
+    if forceAuthDomain: domain
+    elif challenge.netbiosDomain.len > 0: challenge.netbiosDomain
     else: domain
   let credential = smbclient.SmbCredential(
     username: username,
@@ -3315,7 +3317,8 @@ proc probeLdap*(host: string; port, timeoutMs: int;
                 username = ""; password = ""; domain = ""; ntlmHash = "";
                 queries = LdapQueryOptions(rootDse: true);
                 attempts = 1; kerberos = false; external = false;
-                certFile = ""; keyFile = ""; useSsl = false): Future[LdapProbe] {.async.} =
+                certFile = ""; keyFile = ""; useSsl = false;
+                targetDomain = ""): Future[LdapProbe] {.async.} =
   var socket = newLdapSocket(port)
   result = LdapProbe(host: host, port: port)
   try:
@@ -3330,6 +3333,7 @@ proc probeLdap*(host: string; port, timeoutMs: int;
 
     var messageId = 1
     var effectiveDomain = domain
+    var queryDomain = if targetDomain.len > 0: targetDomain else: domain
     var discoveredBaseDn = ""
     var discoveredAttrs = initTable[string, seq[string]]()
     if username.len > 0 and effectiveDomain.len == 0 and
@@ -3386,7 +3390,8 @@ proc probeLdap*(host: string; port, timeoutMs: int;
     elif username.len > 0 and ntlmHash.len > 0 and password.len == 0:
       result.authAttempted = true
       let ntlmBind = await ntlmSaslBind(socket, username, password, ntlmHash,
-        effectiveDomain, messageId, timeoutMs)
+        effectiveDomain, messageId, timeoutMs,
+        forceAuthDomain = targetDomain.len > 0)
       messageId = ntlmBind.nextMessageId
       bindResult = (ntlmBind.code, "", ntlmBind.diagnostic)
     else:
