@@ -1,3 +1,11 @@
+nimux (1.0.9) unstable; urgency=medium
+
+  * Kerberos: cross-domain Kerberoasting via ccache and external krb5 config.
+  * LDAP: --target-domain flag for cross-domain NTLM authentication.
+  * LDAP: show description and sAMAccountName for deleted objects.
+
+ -- Chokri Hammedi <52697989+blue0x1@users.noreply.github.com>  Mon, 01 Dec 2026 12:00:00 +0300
+
 nimux (1.0.8) unstable; urgency=medium
 
   * LDAP: fixed missing TLS handshake on several LDAPS read/write paths
