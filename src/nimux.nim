@@ -13494,7 +13494,12 @@ proc renderProtocolLine(node: JsonNode): string =
     if node.hasKey("deleted") and node["deleted"].len > 0:
       section("deleted objects", node["deleted"].len):
         for entry in node["deleted"]:
-          row(red("● ") & bold(firstValue(entry, "cn")) & "  " & dim(entry{"dn"}.getStr()))
+          let desc = firstValue(entry, "description")
+          let sam = firstValue(entry, "sAMAccountName")
+          var line = red("● ") & bold(firstValue(entry, "cn")) & "  " & dim(entry{"dn"}.getStr())
+          if sam.len > 0: line.add "\n        sAMAccountName: " & sam
+          if desc.len > 0: line.add "\n        description:    " & yellow(desc)
+          row(line)
     if node.hasKey("locked") and node["locked"].len > 0:
       section("locked users", node["locked"].len):
         for entry in node["locked"]:
