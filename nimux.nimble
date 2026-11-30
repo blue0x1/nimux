@@ -1,4 +1,4 @@
-version       = "1.0.7"
+version       = "1.0.8"
 author        = "Chokri Hammedi (blue0x1)"
 description   = "Pure-Nim network enumeration and remote execution toolkit"
 license       = "AGPL-3.0-only"
