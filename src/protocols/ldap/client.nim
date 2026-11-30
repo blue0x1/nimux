@@ -762,7 +762,7 @@ proc functionalityName(level: string): string =
     if level.len == 0: "unknown" else: "level " & level
 
 proc sendLdap(socket: AsyncSocket; request: string; timeoutMs: int): Future[string] {.async.} =
-  await socket.send(request)
+  if not await withTimeout(socket.send(request), timeoutMs): return ""
   var buffer = ""
   let deadline = epochTime() + timeoutMs.float / 1000.0
   while buffer.len < 2:
@@ -844,7 +844,7 @@ proc sendLdapSealed(socket: AsyncSocket; request: string; timeoutMs: int;
     var msg = ""
     msg.addU32Be(wrapped.len.uint32)
     msg.add wrapped
-    await socket.send(msg)
+    if not await withTimeout(socket.send(msg), timeoutMs): return ""
     let frame = await recvGssLdapFrame(socket, timeoutMs)
     if frame.len == 0: return ""
     return state.gssCtx.unwrapToken(frame)
@@ -855,7 +855,7 @@ proc sendLdapSealed(socket: AsyncSocket; request: string; timeoutMs: int;
   var wrapped = ""
   wrapped.addU32Be(wrappedBody.len.uint32)
   wrapped.add wrappedBody
-  await socket.send(wrapped)
+  if not await withTimeout(socket.send(wrapped), timeoutMs): return ""
 
   var buffer = ""
   let deadline = epochTime() + timeoutMs.float / 1000.0
@@ -888,9 +888,9 @@ proc newLdapSocket(port: int): AsyncSocket =
   result = newAsyncSocket()
 
 proc wrapLdapsAfterConnect(socket: AsyncSocket; host: string; port: int;
-                           certFile = ""; keyFile = ""): tuple[ok: bool, message: string] =
+                           certFile = ""; keyFile = ""; forceTls = false): tuple[ok: bool, message: string] =
   when defined(ssl):
-    if port in [636, 3269]:
+    if forceTls or port in [636, 3269]:
       try:
         let ctx = newContext(verifyMode = CVerifyNone,
           certFile = certFile, keyFile = keyFile)
@@ -898,7 +898,7 @@ proc wrapLdapsAfterConnect(socket: AsyncSocket; host: string; port: int;
       except CatchableError as error:
         return (false, cleanError(error))
   else:
-    if port in [636, 3269]:
+    if forceTls or port in [636, 3269]:
       return (false, "LDAPS requires -d:ssl build")
   result = (true, "")
 
@@ -966,15 +966,16 @@ proc recvUntilDone(socket: AsyncSocket; timeoutMs: int): Future[seq[string]] {.a
     let parsed = parseLdapMessage(buffer)
     if parsed.op == 0x65: return
 
-proc sendLdapSearchProtected(socket: AsyncSocket; request: string; state: LdapWriteSession) {.async.} =
+proc sendLdapSearchProtected(socket: AsyncSocket; request: string; state: LdapWriteSession;
+                             timeoutMs: int): Future[bool] {.async.} =
   if state.gssCtx != nil:
     let wrapped = state.gssCtx.wrapToken(request, confidential = state.gssPrivacy)
     var msg = ""
     msg.addU32Be(wrapped.len.uint32)
     msg.add wrapped
-    await socket.send(msg)
+    return await withTimeout(socket.send(msg), timeoutMs)
   else:
-    await socket.send(request)
+    return await withTimeout(socket.send(request), timeoutMs)
 
 proc recvLdapSearchProtected(socket: AsyncSocket; timeoutMs: int;
                              state: LdapWriteSession): Future[seq[string]] {.async.} =
@@ -1108,7 +1109,7 @@ proc kerberosSaslBind(socket: AsyncSocket; host, realm: string;
       buildSaslBindRequest("GSSAPI", outputToken, nextId), timeoutMs)
     if resp.len == 0:
       ctx.close()
-      return (0, "bind: no response", nextId, nil, false)
+      return (80, "bind: no response", nextId, nil, false)
     let parsed = parseLdapMessage(resp)
     if parsed.op != 0x61:
       ctx.close()
@@ -1141,7 +1142,7 @@ proc kerberosSaslBind(socket: AsyncSocket; host, realm: string;
         buildSaslBindRequest("GSSAPI", finalToken, nextId), timeoutMs)
       if finalResp.len == 0:
         ctx.close()
-        return (0, "bind: no response", nextId, nil, false)
+        return (80, "bind: no response", nextId, nil, false)
       let finalParsed = parseLdapMessage(finalResp)
       if finalParsed.op != 0x61:
         ctx.close()
@@ -1523,15 +1524,15 @@ proc ldapBindForWrite(socket: AsyncSocket; host, username, password, ntlmHash,
         inc state.messageId
         let rootReq = buildSearchRequest("", 0, filterPresent("objectClass"),
           @["defaultNamingContext"], sizeLimit = 1, messageId = state.messageId)
-        await socket.send(rootReq)
-        for raw in await recvUntilDone(socket, timeoutMs):
-          let m = parseLdapMessage(raw)
-          if m.op != 0x64: continue
-          let entry = parseSearchEntry(m.body)
-          if "defaultNamingContext" in entry.attrs and
-              entry.attrs["defaultNamingContext"].len > 0:
-            baseDn = entry.attrs["defaultNamingContext"][0]
-            effectiveDomain = dcDnToDomain(baseDn)
+        if await withTimeout(socket.send(rootReq), timeoutMs):
+          for raw in await recvUntilDone(socket, timeoutMs):
+            let m = parseLdapMessage(raw)
+            if m.op != 0x64: continue
+            let entry = parseSearchEntry(m.body)
+            if "defaultNamingContext" in entry.attrs and
+                entry.attrs["defaultNamingContext"].len > 0:
+              baseDn = entry.attrs["defaultNamingContext"][0]
+              effectiveDomain = dcDnToDomain(baseDn)
             break
 
   inc state.messageId
@@ -1539,7 +1540,7 @@ proc ldapBindForWrite(socket: AsyncSocket; host, username, password, ntlmHash,
     let bindResp = await sendLdap(socket,
       buildSaslBindRequest("EXTERNAL", "", state.messageId), timeoutMs)
     if bindResp.len == 0:
-      return (0, "bind: no response", effectiveDomain, baseDn)
+      return (80, "bind: no response", effectiveDomain, baseDn)
     let parsedBind = parseLdapMessage(bindResp)
     if parsedBind.op != 0x61:
       return (0, "non-LDAP bind response", effectiveDomain, baseDn)
@@ -1571,7 +1572,7 @@ proc ldapBindForWrite(socket: AsyncSocket; host, username, password, ntlmHash,
       buildSimpleBindRequest(decodeBindDn(username, password, effectiveDomain),
         password, state.messageId), timeoutMs)
     if bindResp.len == 0:
-      return (0, "bind: no response", effectiveDomain, baseDn)
+      return (80, "bind: no response", effectiveDomain, baseDn)
     let parsedBind = parseLdapMessage(bindResp)
     if parsedBind.op != 0x61:
       return (0, "non-LDAP bind response", effectiveDomain, baseDn)
@@ -1597,7 +1598,7 @@ proc discoverBaseDn(socket: AsyncSocket; timeoutMs: int; state: LdapWriteSession
             entry.attrs["defaultNamingContext"].len > 0:
           return entry.attrs["defaultNamingContext"][0]
   else:
-    await socket.send(rootReq)
+    if not await withTimeout(socket.send(rootReq), timeoutMs): return ""
     for raw in await recvUntilDone(socket, timeoutMs):
       let m = parseLdapMessage(raw)
       if m.op != 0x64: continue
@@ -1632,7 +1633,7 @@ proc findLdapAccount(socket: AsyncSocket; timeoutMs: int; state: LdapWriteSessio
     var msg = ""
     msg.addU32Be(wrapped.len.uint32)
     msg.add wrapped
-    await socket.send(msg)
+    if not await withTimeout(socket.send(msg), timeoutMs): return
     let deadline = epochTime() + timeoutMs.float / 1000.0
     while true:
       let remaining = int((deadline - epochTime()) * 1000)
@@ -1646,7 +1647,7 @@ proc findLdapAccount(socket: AsyncSocket; timeoutMs: int; state: LdapWriteSessio
         return parseSearchEntry(m.body)
       if m.op == 0x65: break
     return
-  await socket.send(req)
+  if not await withTimeout(socket.send(req), timeoutMs): return
   for raw in await recvUntilDone(socket, timeoutMs):
     let m = parseLdapMessage(raw)
     if m.op != 0x64: continue
@@ -1655,7 +1656,7 @@ proc findLdapAccount(socket: AsyncSocket; timeoutMs: int; state: LdapWriteSessio
 proc addComputerLdap*(host: string; port, timeoutMs: int;
                       username, password, ntlmHash, domain: string;
                       computerName, computerPassword: string;
-                      computerOu = ""; dnsHostName = ""): Future[LdapAddComputerResult] {.async.} =
+                      computerOu = ""; dnsHostName = ""; useSsl = false): Future[LdapAddComputerResult] {.async.} =
   var socket = newLdapSocket(port)
   result = LdapAddComputerResult(host: host, port: port)
   try:
@@ -1664,6 +1665,10 @@ proc addComputerLdap*(host: string; port, timeoutMs: int;
       result.message = "timeout"
       return
     result.reachable = true
+    let secure = wrapLdapsAfterConnect(socket, host, port, forceTls = useSsl)
+    if not secure.ok:
+      result.message = secure.message
+      return
 
     var messageId = 1
     var effectiveDomain = domain
@@ -1684,16 +1689,16 @@ proc addComputerLdap*(host: string; port, timeoutMs: int;
           inc messageId
           let rootReq = buildSearchRequest("", 0, filterPresent("objectClass"),
             @["defaultNamingContext"], sizeLimit = 1, messageId = messageId)
-          await socket.send(rootReq)
-          let rootMessages = await recvUntilDone(socket, timeoutMs)
-          for raw in rootMessages:
-            let m = parseLdapMessage(raw)
-            if m.op != 0x64: continue
-            let entry = parseSearchEntry(m.body)
-            if "defaultNamingContext" in entry.attrs and
-                entry.attrs["defaultNamingContext"].len > 0:
-              baseDn = entry.attrs["defaultNamingContext"][0]
-              effectiveDomain = dcDnToDomain(baseDn)
+          if await withTimeout(socket.send(rootReq), timeoutMs):
+            let rootMessages = await recvUntilDone(socket, timeoutMs)
+            for raw in rootMessages:
+              let m = parseLdapMessage(raw)
+              if m.op != 0x64: continue
+              let entry = parseSearchEntry(m.body)
+              if "defaultNamingContext" in entry.attrs and
+                  entry.attrs["defaultNamingContext"].len > 0:
+                baseDn = entry.attrs["defaultNamingContext"][0]
+                effectiveDomain = dcDnToDomain(baseDn)
 
     if ntlmHash.len > 0 or password.len > 0:
       let bindResult = await ntlmSaslBind(socket, username, password, ntlmHash,
@@ -1728,16 +1733,16 @@ proc addComputerLdap*(host: string; port, timeoutMs: int;
       inc messageId
       let rootReq = buildSearchRequest("", 0, filterPresent("objectClass"),
         @["defaultNamingContext"], sizeLimit = 1, messageId = messageId)
-      await socket.send(rootReq)
-      let rootMessages = await recvUntilDone(socket, timeoutMs)
-      for raw in rootMessages:
-        let m = parseLdapMessage(raw)
-        if m.op != 0x64: continue
-        let entry = parseSearchEntry(m.body)
-        if "defaultNamingContext" in entry.attrs and
-            entry.attrs["defaultNamingContext"].len > 0:
-          baseDn = entry.attrs["defaultNamingContext"][0]
-          break
+      if await withTimeout(socket.send(rootReq), timeoutMs):
+        let rootMessages = await recvUntilDone(socket, timeoutMs)
+        for raw in rootMessages:
+          let m = parseLdapMessage(raw)
+          if m.op != 0x64: continue
+          let entry = parseSearchEntry(m.body)
+          if "defaultNamingContext" in entry.attrs and
+              entry.attrs["defaultNamingContext"].len > 0:
+            baseDn = entry.attrs["defaultNamingContext"][0]
+            break
     result.defaultNamingContext = baseDn
     if baseDn.len == 0 and computerOu.len == 0:
       result.message = "could not discover defaultNamingContext; use --computer-ou"
@@ -1799,7 +1804,7 @@ proc addComputerLdap*(host: string; port, timeoutMs: int;
 
 proc applyLdapActions*(host: string; port, timeoutMs: int;
                        username, password, ntlmHash, domain: string;
-                       actions: seq[LdapWriteAction]; kerberos = false): Future[LdapWriteResult] {.async.} =
+                       actions: seq[LdapWriteAction]; kerberos = false; useSsl = false): Future[LdapWriteResult] {.async.} =
   proc needsSecurePasswordWrite(): bool =
     for action in actions:
       for attr in action.attrs:
@@ -1833,14 +1838,10 @@ proc applyLdapActions*(host: string; port, timeoutMs: int;
       result.message = "timeout"
       return
     result.reachable = true
-    when defined(ssl):
-      if port in [636, 3269]:
-        let ctx = newContext(verifyMode = CVerifyNone)
-        ctx.wrapConnectedSocket(socket, handshakeAsClient)
-    else:
-      if port in [636, 3269]:
-        result.message = "LDAPS requires -d:ssl build"
-        return
+    let secure = wrapLdapsAfterConnect(socket, host, port, forceTls = useSsl)
+    if not secure.ok:
+      result.message = secure.message
+      return
 
     let state = LdapWriteSession(messageId: 1)
     let securePasswordWrite = needsSecurePasswordWrite()
@@ -1991,7 +1992,7 @@ proc findDeletedLdapObject(socket: AsyncSocket; timeoutMs: int; state: LdapWrite
     var msg = ""
     msg.addU32Be(wrapped.len.uint32)
     msg.add wrapped
-    await socket.send(msg)
+    if not await withTimeout(socket.send(msg), timeoutMs): return
     let deadline = epochTime() + timeoutMs.float / 1000.0
     while true:
       let remaining = int((deadline - epochTime()) * 1000)
@@ -2006,7 +2007,7 @@ proc findDeletedLdapObject(socket: AsyncSocket; timeoutMs: int; state: LdapWrite
       let entry = parseSearchEntry(m.body)
       if matchEntry(entry): return entry
     return
-  await socket.send(req)
+  if not await withTimeout(socket.send(req), timeoutMs): return
   for raw in await recvUntilDone(socket, timeoutMs):
     let m = parseLdapMessage(raw)
     if m.op != 0x64: continue
@@ -2016,7 +2017,7 @@ proc findDeletedLdapObject(socket: AsyncSocket; timeoutMs: int; state: LdapWrite
 proc restoreDeletedObject*(host: string; port, timeoutMs: int;
                            username, password, ntlmHash, domain: string;
                            deletedDn, name, restoreTo, newName: string;
-                           kerberos = false): Future[LdapWriteResult] {.async.} =
+                           kerberos = false; useSsl = false): Future[LdapWriteResult] {.async.} =
   var socket = newLdapSocket(port)
   result = LdapWriteResult(host: host, port: port)
   try:
@@ -2025,6 +2026,10 @@ proc restoreDeletedObject*(host: string; port, timeoutMs: int;
       result.message = "timeout"
       return
     result.reachable = true
+    let secure = wrapLdapsAfterConnect(socket, host, port, forceTls = useSsl)
+    if not secure.ok:
+      result.message = secure.message
+      return
     let state = LdapWriteSession(messageId: 1)
     let bindResult = await ldapBindForWrite(socket, host, username, password, ntlmHash,
       domain, state, timeoutMs, kerberos=kerberos)
@@ -2124,7 +2129,7 @@ proc restoreDeletedObject*(host: string; port, timeoutMs: int;
 proc moveObject*(host: string; port, timeoutMs: int;
                  username, password, ntlmHash, domain: string;
                  sourceDn, newParentDn: string;
-                 kerberos = false): Future[LdapWriteResult] {.async.} =
+                 kerberos = false; useSsl = false): Future[LdapWriteResult] {.async.} =
   var socket = newLdapSocket(port)
   result = LdapWriteResult(host: host, port: port)
   try:
@@ -2133,6 +2138,10 @@ proc moveObject*(host: string; port, timeoutMs: int;
       result.message = "timeout"
       return
     result.reachable = true
+    let secure = wrapLdapsAfterConnect(socket, host, port, forceTls = useSsl)
+    if not secure.ok:
+      result.message = secure.message
+      return
     let state = LdapWriteSession(messageId: 1)
     let bindResult = await ldapBindForWrite(socket, host, username, password, ntlmHash,
       domain, state, timeoutMs, kerberos=kerberos)
@@ -2180,7 +2189,7 @@ proc moveObject*(host: string; port, timeoutMs: int;
 
 proc addDomainAdminsMember*(host: string; port, timeoutMs: int;
                             username, password, ntlmHash, domain,
-                            account: string; kerberos = false): Future[LdapWriteResult] {.async.} =
+                            account: string; kerberos = false; useSsl = false): Future[LdapWriteResult] {.async.} =
   var socket = newLdapSocket(port)
   result = LdapWriteResult(host: host, port: port)
   try:
@@ -2189,6 +2198,10 @@ proc addDomainAdminsMember*(host: string; port, timeoutMs: int;
       result.message = "timeout"
       return
     result.reachable = true
+    let secure = wrapLdapsAfterConnect(socket, host, port, forceTls = useSsl)
+    if not secure.ok:
+      result.message = secure.message
+      return
     let state = LdapWriteSession(messageId: 1)
     let bindResult = await ldapBindForWrite(socket, host, username, password, ntlmHash,
       domain, state, timeoutMs, kerberos=kerberos)
@@ -2208,7 +2221,7 @@ proc addDomainAdminsMember*(host: string; port, timeoutMs: int;
     let action = LdapWriteAction(kind: lwModify, dn: groupDn,
       mods: @[LdapModification(op: lmoAdd, attr: "member", values: @[memberEntry.dn])])
     result = await applyLdapActions(host, port, timeoutMs, username, password,
-      ntlmHash, domain, @[action], kerberos=kerberos)
+      ntlmHash, domain, @[action], kerberos=kerberos, useSsl=useSsl)
   except CatchableError as error:
     if result.message.len == 0:
       result.message = cleanError(error)
@@ -2218,7 +2231,7 @@ proc addDomainAdminsMember*(host: string; port, timeoutMs: int;
 proc modifyGroupMember*(host: string; port, timeoutMs: int;
                         username, password, ntlmHash, domain,
                         groupName, memberName: string; remove = false;
-                        kerberos = false): Future[LdapWriteResult] {.async.} =
+                        kerberos = false; useSsl = false): Future[LdapWriteResult] {.async.} =
   var socket = newLdapSocket(port)
   result = LdapWriteResult(host: host, port: port)
   try:
@@ -2227,6 +2240,10 @@ proc modifyGroupMember*(host: string; port, timeoutMs: int;
       result.message = "timeout"
       return
     result.reachable = true
+    let secure = wrapLdapsAfterConnect(socket, host, port, forceTls = useSsl)
+    if not secure.ok:
+      result.message = secure.message
+      return
     let state = LdapWriteSession(messageId: 1)
     let bindResult = await ldapBindForWrite(socket, host, username, password, ntlmHash,
       domain, state, timeoutMs, kerberos=kerberos)
@@ -2253,7 +2270,7 @@ proc modifyGroupMember*(host: string; port, timeoutMs: int;
       mods: @[LdapModification(op: if remove: lmoDelete else: lmoAdd,
         attr: "member", values: @[memberEntry.dn])])
     result = await applyLdapActions(host, port, timeoutMs, username, password,
-      ntlmHash, domain, @[action], kerberos=kerberos)
+      ntlmHash, domain, @[action], kerberos=kerberos, useSsl=useSsl)
   except CatchableError as error:
     if result.message.len == 0:
       result.message = cleanError(error)
@@ -2262,7 +2279,7 @@ proc modifyGroupMember*(host: string; port, timeoutMs: int;
 
 proc setAccountSpn*(host: string; port, timeoutMs: int;
                     username, password, ntlmHash, domain,
-                    account, spn: string; kerberos = false): Future[LdapWriteResult] {.async.} =
+                    account, spn: string; kerberos = false; useSsl = false): Future[LdapWriteResult] {.async.} =
   var socket = newLdapSocket(port)
   result = LdapWriteResult(host: host, port: port)
   try:
@@ -2271,6 +2288,10 @@ proc setAccountSpn*(host: string; port, timeoutMs: int;
       result.message = "timeout"
       return
     result.reachable = true
+    let secure = wrapLdapsAfterConnect(socket, host, port, forceTls = useSsl)
+    if not secure.ok:
+      result.message = secure.message
+      return
     let state = LdapWriteSession(messageId: 1)
     let bindResult = await ldapBindForWrite(socket, host, username, password, ntlmHash,
       domain, state, timeoutMs, kerberos=kerberos)
@@ -2289,7 +2310,7 @@ proc setAccountSpn*(host: string; port, timeoutMs: int;
     let action = LdapWriteAction(kind: lwModify, dn: acct.dn,
       mods: @[LdapModification(op: lmoAdd, attr: "servicePrincipalName", values: @[spn])])
     result = await applyLdapActions(host, port, timeoutMs, username, password,
-      ntlmHash, domain, @[action], kerberos=kerberos)
+      ntlmHash, domain, @[action], kerberos=kerberos, useSsl=useSsl)
   except CatchableError as error:
     if result.message.len == 0:
       result.message = cleanError(error)
@@ -2299,7 +2320,7 @@ proc setAccountSpn*(host: string; port, timeoutMs: int;
 proc addAccountAttribute*(host: string; port, timeoutMs: int;
                           username, password, ntlmHash, domain,
                           account, attr, value: string; kerberos = false;
-                          replace = false): Future[LdapWriteResult] {.async.} =
+                          replace = false; useSsl = false): Future[LdapWriteResult] {.async.} =
   var socket = newLdapSocket(port)
   result = LdapWriteResult(host: host, port: port)
   try:
@@ -2308,6 +2329,10 @@ proc addAccountAttribute*(host: string; port, timeoutMs: int;
       result.message = "timeout"
       return
     result.reachable = true
+    let secure = wrapLdapsAfterConnect(socket, host, port, forceTls = useSsl)
+    if not secure.ok:
+      result.message = secure.message
+      return
     let state = LdapWriteSession(messageId: 1)
     let bindResult = await ldapBindForWrite(socket, host, username, password, ntlmHash,
       domain, state, timeoutMs, kerberos=kerberos)
@@ -2328,7 +2353,7 @@ proc addAccountAttribute*(host: string; port, timeoutMs: int;
       mods: @[LdapModification(op: if replace: lmoReplace else: lmoAdd,
         attr: attr, values: @[actualValue])])
     result = await applyLdapActions(host, port, timeoutMs, username, password,
-      ntlmHash, domain, @[action], kerberos=kerberos)
+      ntlmHash, domain, @[action], kerberos=kerberos, useSsl=useSsl)
   except CatchableError as error:
     if result.message.len == 0:
       result.message = cleanError(error)
@@ -2338,7 +2363,7 @@ proc addAccountAttribute*(host: string; port, timeoutMs: int;
 proc replaceAccountAttributeValue*(host: string; port, timeoutMs: int;
                                    username, password, ntlmHash, domain,
                                    account, attr, value: string;
-                                   kerberos = false): Future[LdapWriteResult] {.async.} =
+                                   kerberos = false; useSsl = false): Future[LdapWriteResult] {.async.} =
   var socket = newLdapSocket(port)
   result = LdapWriteResult(host: host, port: port)
   try:
@@ -2347,6 +2372,10 @@ proc replaceAccountAttributeValue*(host: string; port, timeoutMs: int;
       result.message = "timeout"
       return
     result.reachable = true
+    let secure = wrapLdapsAfterConnect(socket, host, port, forceTls = useSsl)
+    if not secure.ok:
+      result.message = secure.message
+      return
     let state = LdapWriteSession(messageId: 1)
     let bindResult = await ldapBindForWrite(socket, host, username, password, ntlmHash,
       domain, state, timeoutMs, kerberos=kerberos)
@@ -2366,7 +2395,7 @@ proc replaceAccountAttributeValue*(host: string; port, timeoutMs: int;
     let action = LdapWriteAction(kind: lwModify, dn: acct.dn,
       mods: @[LdapModification(op: lmoReplace, attr: attr, values: vals)])
     result = await applyLdapActions(host, port, timeoutMs, username, password,
-      ntlmHash, domain, @[action], kerberos=kerberos)
+      ntlmHash, domain, @[action], kerberos=kerberos, useSsl=useSsl)
   except CatchableError as error:
     if result.message.len == 0:
       result.message = cleanError(error)
@@ -2376,7 +2405,7 @@ proc replaceAccountAttributeValue*(host: string; port, timeoutMs: int;
 proc modifyAccountAttributeValue*(host: string; port, timeoutMs: int;
                                   username, password, ntlmHash, domain,
                                   account, attr, value: string; deleteValue = false;
-                                  kerberos = false): Future[LdapWriteResult] {.async.} =
+                                  kerberos = false; useSsl = false): Future[LdapWriteResult] {.async.} =
   var socket = newLdapSocket(port)
   result = LdapWriteResult(host: host, port: port)
   try:
@@ -2385,6 +2414,10 @@ proc modifyAccountAttributeValue*(host: string; port, timeoutMs: int;
       result.message = "timeout"
       return
     result.reachable = true
+    let secure = wrapLdapsAfterConnect(socket, host, port, forceTls = useSsl)
+    if not secure.ok:
+      result.message = secure.message
+      return
     let state = LdapWriteSession(messageId: 1)
     let bindResult = await ldapBindForWrite(socket, host, username, password, ntlmHash,
       domain, state, timeoutMs, kerberos=kerberos)
@@ -2405,7 +2438,7 @@ proc modifyAccountAttributeValue*(host: string; port, timeoutMs: int;
     let action = LdapWriteAction(kind: lwModify, dn: acct.dn,
       mods: @[LdapModification(op: op, attr: attr, values: @[actualValue])])
     result = await applyLdapActions(host, port, timeoutMs, username, password,
-      ntlmHash, domain, @[action], kerberos=kerberos)
+      ntlmHash, domain, @[action], kerberos=kerberos, useSsl=useSsl)
   except CatchableError as error:
     if result.message.len == 0:
       result.message = cleanError(error)
@@ -2414,7 +2447,7 @@ proc modifyAccountAttributeValue*(host: string; port, timeoutMs: int;
 
 proc nestedGroupsForAccount*(host: string; port, timeoutMs: int;
                              username, password, ntlmHash, domain,
-                             account: string; kerberos = false): Future[LdapNestedGroupsResult] {.async.} =
+                             account: string; kerberos = false; useSsl = false): Future[LdapNestedGroupsResult] {.async.} =
   var socket = newLdapSocket(port)
   result = LdapNestedGroupsResult(host: host, port: port, target: account)
   try:
@@ -2423,6 +2456,10 @@ proc nestedGroupsForAccount*(host: string; port, timeoutMs: int;
       result.message = "timeout"
       return
     result.reachable = true
+    let secure = wrapLdapsAfterConnect(socket, host, port, forceTls = useSsl)
+    if not secure.ok:
+      result.message = secure.message
+      return
     let state = LdapWriteSession(messageId: 1)
     let bindResult = await ldapBindForWrite(socket, host, username, password, ntlmHash,
       domain, state, timeoutMs, kerberos=kerberos)
@@ -2449,7 +2486,9 @@ proc nestedGroupsForAccount*(host: string; port, timeoutMs: int;
     let req = buildSearchRequest(baseDn, 2, recursiveFilter,
       @["sAMAccountName", "cn", "description", "objectSid", "groupType"],
       sizeLimit = 1000, messageId = state.messageId)
-    await socket.send(req)
+    if not await withTimeout(socket.send(req), timeoutMs):
+      result.message = "timeout"
+      return
     for raw in await recvUntilDone(socket, timeoutMs):
       let m = parseLdapMessage(raw)
       if m.op != 0x64: continue
@@ -2464,7 +2503,7 @@ proc nestedGroupsForAccount*(host: string; port, timeoutMs: int;
 
 proc aclForObject*(host: string; port, timeoutMs: int;
                    username, password, ntlmHash, domain,
-                   target: string; kerberos = false): Future[LdapAclResult] {.async.} =
+                   target: string; kerberos = false; useSsl = false): Future[LdapAclResult] {.async.} =
   var socket = newLdapSocket(port)
   result = LdapAclResult(host: host, port: port, target: target)
   try:
@@ -2473,6 +2512,10 @@ proc aclForObject*(host: string; port, timeoutMs: int;
       result.message = "timeout"
       return
     result.reachable = true
+    let secure = wrapLdapsAfterConnect(socket, host, port, forceTls = useSsl)
+    if not secure.ok:
+      result.message = secure.message
+      return
     let state = LdapWriteSession(messageId: 1)
     let bindResult = await ldapBindForWrite(socket, host, username, password, ntlmHash,
       domain, state, timeoutMs, kerberos=kerberos)
@@ -2499,7 +2542,9 @@ proc aclForObject*(host: string; port, timeoutMs: int;
     let req = buildSearchRequestWithControls(targetDn, 0, filterPresent("objectClass"),
       @["nTSecurityDescriptor"], buildSdFlagsControl(0x07),
       sizeLimit = 1, messageId = state.messageId)
-    await sendLdapSearchProtected(socket, req, state)
+    if not await sendLdapSearchProtected(socket, req, state, timeoutMs):
+      result.message = "timeout"
+      return
     for raw in await recvLdapSearchProtected(socket, timeoutMs, state):
       let m = parseLdapMessage(raw)
       if m.op != 0x64: continue
@@ -2520,12 +2565,60 @@ proc aclForObject*(host: string; port, timeoutMs: int;
   finally:
     closeLdapSocket(socket)
 
+proc aclMapForDns*(host: string; port, timeoutMs: int;
+                   username, password, ntlmHash, domain: string;
+                   dns: seq[string]; kerberos = false; useSsl = false): Future[Table[string, LdapAclResult]] {.async.} =
+  result = initTable[string, LdapAclResult]()
+  if dns.len == 0:
+    return
+  var socket = newLdapSocket(port)
+  try:
+    let connected = await netproxy.connectTcp(socket, host, port, timeoutMs)
+    if not connected:
+      return
+    let secure = wrapLdapsAfterConnect(socket, host, port, forceTls = useSsl)
+    if not secure.ok:
+      return
+    let state = LdapWriteSession(messageId: 1)
+    let bindResult = await ldapBindForWrite(socket, host, username, password, ntlmHash,
+      domain, state, timeoutMs, kerberos=kerberos)
+    if bindResult.code != 0:
+      return
+    for dn in dns:
+      if dn.len == 0 or result.hasKey(dn):
+        continue
+      var item = LdapAclResult(host: host, port: port, target: dn, targetDn: dn,
+        reachable: true, authenticated: true)
+      inc state.messageId
+      let req = buildSearchRequestWithControls(dn, 0, filterPresent("objectClass"),
+        @["nTSecurityDescriptor"], buildSdFlagsControl(0x07),
+        sizeLimit = 1, messageId = state.messageId)
+      if not await sendLdapSearchProtected(socket, req, state, timeoutMs):
+        result[dn] = item
+        continue
+      for raw in await recvLdapSearchProtected(socket, timeoutMs, state):
+        let m = parseLdapMessage(raw)
+        if m.op != 0x64: continue
+        let sdEntry = parseSearchEntry(m.body)
+        if "nTSecurityDescriptor" in sdEntry.attrs and
+            sdEntry.attrs["nTSecurityDescriptor"].len > 0:
+          let parsed = parseSecurityDescriptor(sdEntry.attrs["nTSecurityDescriptor"][0])
+          item.ownerSid = parsed.owner
+          item.groupSid = parsed.group
+          item.aces = parsed.aces
+          item.success = true
+      result[dn] = item
+  except CatchableError:
+    discard
+  finally:
+    closeLdapSocket(socket)
+
 proc modifyAclForObject*(host: string; port, timeoutMs: int;
                          username, password, ntlmHash, domain,
                          target, principal: string; rights: seq[string];
                          addAce: bool; denyAce = false; aceFlags = 0;
                          objectType = ""; inheritedObjectType = "";
-                         exact = false; kerberos = false): Future[LdapAclModifyResult] {.async.} =
+                         exact = false; kerberos = false; useSsl = false): Future[LdapAclModifyResult] {.async.} =
   var socket = newLdapSocket(port)
   result = LdapAclModifyResult(host: host, port: port, target: target,
     principal: principal, operation: if addAce: (if denyAce: "acl-deny" else: "acl-add") else: "acl-remove",
@@ -2537,6 +2630,10 @@ proc modifyAclForObject*(host: string; port, timeoutMs: int;
       result.message = "timeout"
       return
     result.reachable = true
+    let secure = wrapLdapsAfterConnect(socket, host, port, forceTls = useSsl)
+    if not secure.ok:
+      result.message = secure.message
+      return
     let state = LdapWriteSession(messageId: 1)
     let bindResult = await ldapBindForWrite(socket, host, username, password, ntlmHash,
       domain, state, timeoutMs, kerberos=kerberos)
@@ -2579,7 +2676,9 @@ proc modifyAclForObject*(host: string; port, timeoutMs: int;
     let readReq = buildSearchRequestWithControls(targetDn, 0, filterPresent("objectClass"),
       @["nTSecurityDescriptor"], buildSdFlagsControl(0x04),
       sizeLimit = 1, messageId = state.messageId)
-    await sendLdapSearchProtected(socket, readReq, state)
+    if not await sendLdapSearchProtected(socket, readReq, state, timeoutMs):
+      result.message = "timeout"
+      return
     var sd = ""
     for raw in await recvLdapSearchProtected(socket, timeoutMs, state):
       let m = parseLdapMessage(raw)
@@ -2654,7 +2753,7 @@ proc modifyAclForObject*(host: string; port, timeoutMs: int;
 
 proc setOwnerForObject*(host: string; port, timeoutMs: int;
                         username, password, ntlmHash, domain,
-                        target, owner: string; kerberos = false): Future[LdapAclModifyResult] {.async.} =
+                        target, owner: string; kerberos = false; useSsl = false): Future[LdapAclModifyResult] {.async.} =
   var socket = newLdapSocket(port)
   result = LdapAclModifyResult(host: host, port: port, target: target,
     owner: owner, operation: "set-owner")
@@ -2664,6 +2763,10 @@ proc setOwnerForObject*(host: string; port, timeoutMs: int;
       result.message = "timeout"
       return
     result.reachable = true
+    let secure = wrapLdapsAfterConnect(socket, host, port, forceTls = useSsl)
+    if not secure.ok:
+      result.message = secure.message
+      return
     let state = LdapWriteSession(messageId: 1)
     let bindResult = await ldapBindForWrite(socket, host, username, password, ntlmHash,
       domain, state, timeoutMs, kerberos=kerberos)
@@ -2701,7 +2804,9 @@ proc setOwnerForObject*(host: string; port, timeoutMs: int;
     let readReq = buildSearchRequestWithControls(targetDn, 0, filterPresent("objectClass"),
       @["nTSecurityDescriptor"], buildSdFlagsControl(0x07),
       sizeLimit = 1, messageId = state.messageId)
-    await socket.send(readReq)
+    if not await withTimeout(socket.send(readReq), timeoutMs):
+      result.message = "timeout"
+      return
     var sd = ""
     for raw in await recvUntilDone(socket, timeoutMs):
       let m = parseLdapMessage(raw)
@@ -2762,7 +2867,7 @@ proc findGpoObject(socket: AsyncSocket; timeoutMs: int; state: LdapWriteSession;
       ])
   let req = buildSearchRequest(base, scope, filter, attrs,
     sizeLimit = 1, messageId = state.messageId)
-  await socket.send(req)
+  if not await withTimeout(socket.send(req), timeoutMs): return
   for raw in await recvUntilDone(socket, timeoutMs):
     let m = parseLdapMessage(raw)
     if m.op != 0x64: continue
@@ -2770,7 +2875,7 @@ proc findGpoObject(socket: AsyncSocket; timeoutMs: int; state: LdapWriteSession;
 
 proc gpoInfo*(host: string; port, timeoutMs: int;
               username, password, ntlmHash, domain,
-              gpo: string; kerberos = false): Future[LdapGpoInfoResult] {.async.} =
+              gpo: string; kerberos = false; useSsl = false): Future[LdapGpoInfoResult] {.async.} =
   var socket = newLdapSocket(port)
   result = LdapGpoInfoResult(host: host, port: port, gpo: gpo)
   try:
@@ -2779,6 +2884,10 @@ proc gpoInfo*(host: string; port, timeoutMs: int;
       result.message = "timeout"
       return
     result.reachable = true
+    let secure = wrapLdapsAfterConnect(socket, host, port, forceTls = useSsl)
+    if not secure.ok:
+      result.message = secure.message
+      return
     let state = LdapWriteSession(messageId: 1)
     let bindResult = await ldapBindForWrite(socket, host, username, password, ntlmHash,
       domain, state, timeoutMs, kerberos=kerberos)
@@ -2820,7 +2929,7 @@ proc gpoInfo*(host: string; port, timeoutMs: int;
 proc setGpoLink*(host: string; port, timeoutMs: int;
                  username, password, ntlmHash, domain,
                  gpo, targetDn: string; unlink = false;
-                 kerberos = false): Future[LdapWriteResult] {.async.} =
+                 kerberos = false; useSsl = false): Future[LdapWriteResult] {.async.} =
   var socket = newLdapSocket(port)
   result = LdapWriteResult(host: host, port: port)
   try:
@@ -2829,6 +2938,10 @@ proc setGpoLink*(host: string; port, timeoutMs: int;
       result.message = "timeout"
       return
     result.reachable = true
+    let secure = wrapLdapsAfterConnect(socket, host, port, forceTls = useSsl)
+    if not secure.ok:
+      result.message = secure.message
+      return
     let state = LdapWriteSession(messageId: 1)
     let bindResult = await ldapBindForWrite(socket, host, username, password, ntlmHash,
       domain, state, timeoutMs, kerberos=kerberos)
@@ -2867,7 +2980,7 @@ proc setGpoLink*(host: string; port, timeoutMs: int;
     let action = LdapWriteAction(kind: lwModify, dn: actualTargetDn,
       mods: @[LdapModification(op: lmoReplace, attr: "gPLink", values: @[next])])
     result = await applyLdapActions(host, port, timeoutMs, username, password,
-      ntlmHash, domain, @[action], kerberos=kerberos)
+      ntlmHash, domain, @[action], kerberos=kerberos, useSsl=useSsl)
   except CatchableError as error:
     if result.message.len == 0:
       result.message = cleanError(error)
@@ -2877,7 +2990,7 @@ proc setGpoLink*(host: string; port, timeoutMs: int;
 proc modifyGpoObject*(host: string; port, timeoutMs: int;
                       username, password, ntlmHash, domain,
                       gpo: string; mods: seq[LdapModification];
-                      kerberos = false): Future[LdapWriteResult] {.async.} =
+                      kerberos = false; useSsl = false): Future[LdapWriteResult] {.async.} =
   var socket = newLdapSocket(port)
   result = LdapWriteResult(host: host, port: port)
   try:
@@ -2886,6 +2999,10 @@ proc modifyGpoObject*(host: string; port, timeoutMs: int;
       result.message = "timeout"
       return
     result.reachable = true
+    let secure = wrapLdapsAfterConnect(socket, host, port, forceTls = useSsl)
+    if not secure.ok:
+      result.message = secure.message
+      return
     let state = LdapWriteSession(messageId: 1)
     let bindResult = await ldapBindForWrite(socket, host, username, password, ntlmHash,
       domain, state, timeoutMs, kerberos=kerberos)
@@ -2905,7 +3022,7 @@ proc modifyGpoObject*(host: string; port, timeoutMs: int;
       return
     let action = LdapWriteAction(kind: lwModify, dn: gpoEntry.dn, mods: mods)
     result = await applyLdapActions(host, port, timeoutMs, username, password,
-      ntlmHash, domain, @[action], kerberos=kerberos)
+      ntlmHash, domain, @[action], kerberos=kerberos, useSsl=useSsl)
   except CatchableError as error:
     if result.message.len == 0:
       result.message = cleanError(error)
@@ -2914,7 +3031,7 @@ proc modifyGpoObject*(host: string; port, timeoutMs: int;
 
 proc lapsForComputer*(host: string; port, timeoutMs: int;
                       username, password, ntlmHash, domain,
-                      computer: string; kerberos = false): Future[LdapLapsResult] {.async.} =
+                      computer: string; kerberos = false; useSsl = false): Future[LdapLapsResult] {.async.} =
   var socket = newLdapSocket(port)
   result = LdapLapsResult(host: host, port: port, computer: computer)
   try:
@@ -2923,6 +3040,10 @@ proc lapsForComputer*(host: string; port, timeoutMs: int;
       result.message = "timeout"
       return
     result.reachable = true
+    let secure = wrapLdapsAfterConnect(socket, host, port, forceTls = useSsl)
+    if not secure.ok:
+      result.message = secure.message
+      return
     let state = LdapWriteSession(messageId: 1)
     let bindResult = await ldapBindForWrite(socket, host, username, password, ntlmHash,
       domain, state, timeoutMs, kerberos=kerberos)
@@ -2981,7 +3102,7 @@ proc lapsForComputer*(host: string; port, timeoutMs: int;
 
 proc setUserEnabled*(host: string; port, timeoutMs: int;
                      username, password, ntlmHash, domain,
-                     account: string; enabled: bool; kerberos = false): Future[LdapWriteResult] {.async.} =
+                     account: string; enabled: bool; kerberos = false; useSsl = false): Future[LdapWriteResult] {.async.} =
   var socket = newLdapSocket(port)
   result = LdapWriteResult(host: host, port: port)
   try:
@@ -2990,6 +3111,10 @@ proc setUserEnabled*(host: string; port, timeoutMs: int;
       result.message = "timeout"
       return
     result.reachable = true
+    let secure = wrapLdapsAfterConnect(socket, host, port, forceTls = useSsl)
+    if not secure.ok:
+      result.message = secure.message
+      return
     let state = LdapWriteSession(messageId: 1)
     let bindResult = await ldapBindForWrite(socket, host, username, password, ntlmHash,
       domain, state, timeoutMs, kerberos=kerberos)
@@ -3013,7 +3138,7 @@ proc setUserEnabled*(host: string; port, timeoutMs: int;
     let action = LdapWriteAction(kind: lwModify, dn: acct.dn,
       mods: @[LdapModification(op: lmoReplace, attr: "userAccountControl", values: @[$uac])])
     result = await applyLdapActions(host, port, timeoutMs, username, password,
-      ntlmHash, domain, @[action], kerberos=kerberos)
+      ntlmHash, domain, @[action], kerberos=kerberos, useSsl=useSsl)
   except CatchableError as error:
     if result.message.len == 0:
       result.message = cleanError(error)
@@ -3022,7 +3147,7 @@ proc setUserEnabled*(host: string; port, timeoutMs: int;
 
 proc setRbcd*(host: string; port, timeoutMs: int;
               username, password, ntlmHash, domain: string;
-              delegateFrom, delegateTo: string; kerberos = false): Future[LdapRbcdResult] {.async.} =
+              delegateFrom, delegateTo: string; kerberos = false; useSsl = false): Future[LdapRbcdResult] {.async.} =
   var socket = newLdapSocket(port)
   result = LdapRbcdResult(host: host, port: port,
     delegateFrom: delegateFrom, delegateTo: delegateTo)
@@ -3032,6 +3157,10 @@ proc setRbcd*(host: string; port, timeoutMs: int;
       result.message = "timeout"
       return
     result.reachable = true
+    let secure = wrapLdapsAfterConnect(socket, host, port, forceTls = useSsl)
+    if not secure.ok:
+      result.message = secure.message
+      return
 
     var messageId = 1
     var effectiveDomain = domain
@@ -3047,15 +3176,15 @@ proc setRbcd*(host: string; port, timeoutMs: int;
           inc messageId
           let rootReq = buildSearchRequest("", 0, filterPresent("objectClass"),
             @["defaultNamingContext"], sizeLimit = 1, messageId = messageId)
-          await socket.send(rootReq)
-          for raw in await recvUntilDone(socket, timeoutMs):
-            let m = parseLdapMessage(raw)
-            if m.op != 0x64: continue
-            let entry = parseSearchEntry(m.body)
-            if "defaultNamingContext" in entry.attrs and
-                entry.attrs["defaultNamingContext"].len > 0:
-              baseDn = entry.attrs["defaultNamingContext"][0]
-              effectiveDomain = dcDnToDomain(baseDn)
+          if await withTimeout(socket.send(rootReq), timeoutMs):
+            for raw in await recvUntilDone(socket, timeoutMs):
+              let m = parseLdapMessage(raw)
+              if m.op != 0x64: continue
+              let entry = parseSearchEntry(m.body)
+              if "defaultNamingContext" in entry.attrs and
+                  entry.attrs["defaultNamingContext"].len > 0:
+                baseDn = entry.attrs["defaultNamingContext"][0]
+                effectiveDomain = dcDnToDomain(baseDn)
 
     inc messageId
     if kerberos:
@@ -3093,15 +3222,15 @@ proc setRbcd*(host: string; port, timeoutMs: int;
       inc messageId
       let rootReq = buildSearchRequest("", 0, filterPresent("objectClass"),
         @["defaultNamingContext"], sizeLimit = 1, messageId = messageId)
-      await socket.send(rootReq)
-      for raw in await recvUntilDone(socket, timeoutMs):
-        let m = parseLdapMessage(raw)
-        if m.op != 0x64: continue
-        let entry = parseSearchEntry(m.body)
-        if "defaultNamingContext" in entry.attrs and
-            entry.attrs["defaultNamingContext"].len > 0:
-          baseDn = entry.attrs["defaultNamingContext"][0]
-          break
+      if await withTimeout(socket.send(rootReq), timeoutMs):
+        for raw in await recvUntilDone(socket, timeoutMs):
+          let m = parseLdapMessage(raw)
+          if m.op != 0x64: continue
+          let entry = parseSearchEntry(m.body)
+          if "defaultNamingContext" in entry.attrs and
+              entry.attrs["defaultNamingContext"].len > 0:
+            baseDn = entry.attrs["defaultNamingContext"][0]
+            break
     result.defaultNamingContext = baseDn
     if baseDn.len == 0:
       result.message = "could not discover defaultNamingContext"
@@ -3127,7 +3256,7 @@ proc setRbcd*(host: string; port, timeoutMs: int;
       let filter = if scope == 0: filterPresent("objectClass") else: accountFilter(name)
       let req = buildSearchRequest(base, scope, filter, attrs,
         sizeLimit = 1, messageId = messageId)
-      await socket.send(req)
+      if not await withTimeout(socket.send(req), timeoutMs): return
       for raw in await recvUntilDone(socket, timeoutMs):
         let m = parseLdapMessage(raw)
         if m.op != 0x64: continue
@@ -3186,7 +3315,7 @@ proc probeLdap*(host: string; port, timeoutMs: int;
                 username = ""; password = ""; domain = ""; ntlmHash = "";
                 queries = LdapQueryOptions(rootDse: true);
                 attempts = 1; kerberos = false; external = false;
-                certFile = ""; keyFile = ""): Future[LdapProbe] {.async.} =
+                certFile = ""; keyFile = ""; useSsl = false): Future[LdapProbe] {.async.} =
   var socket = newLdapSocket(port)
   result = LdapProbe(host: host, port: port)
   try:
@@ -3194,7 +3323,7 @@ proc probeLdap*(host: string; port, timeoutMs: int;
     if not connected:
       result.message = "timeout"
       return
-    let secure = wrapLdapsAfterConnect(socket, host, port, certFile, keyFile)
+    let secure = wrapLdapsAfterConnect(socket, host, port, certFile, keyFile, useSsl)
     if not secure.ok:
       result.message = secure.message
       return
@@ -3217,17 +3346,17 @@ proc probeLdap*(host: string; port, timeoutMs: int;
             "serverName", "ldapServiceName", "supportedSASLMechanisms"]
           let rootReq = buildSearchRequest("", 0, filterPresent("objectClass"),
             rootAttrs, sizeLimit = 1, messageId = messageId)
-          await socket.send(rootReq)
-          let rootMessages = await recvUntilDone(socket, timeoutMs)
-          for raw in rootMessages:
-            let m = parseLdapMessage(raw)
-            if m.op != 0x64: continue
-            let entry = parseSearchEntry(m.body)
-            discoveredAttrs = entry.attrs
-            if "defaultNamingContext" in entry.attrs and
-                entry.attrs["defaultNamingContext"].len > 0:
-              discoveredBaseDn = entry.attrs["defaultNamingContext"][0]
-              effectiveDomain = dcDnToDomain(discoveredBaseDn)
+          if await withTimeout(socket.send(rootReq), timeoutMs):
+            let rootMessages = await recvUntilDone(socket, timeoutMs)
+            for raw in rootMessages:
+              let m = parseLdapMessage(raw)
+              if m.op != 0x64: continue
+              let entry = parseSearchEntry(m.body)
+              discoveredAttrs = entry.attrs
+              if "defaultNamingContext" in entry.attrs and
+                  entry.attrs["defaultNamingContext"].len > 0:
+                discoveredBaseDn = entry.attrs["defaultNamingContext"][0]
+                effectiveDomain = dcDnToDomain(discoveredBaseDn)
     inc messageId
     var bindResult: tuple[code: int, matchedDn, diagnostic: string]
     var probeGssCtx: krb.KerberosContext = nil
@@ -3305,15 +3434,15 @@ proc probeLdap*(host: string; port, timeoutMs: int;
 
     result.queryRequested = true
 
-    proc gssSend(req: string) {.async.} =
+    proc gssSend(req: string): Future[bool] {.async.} =
       if probeGssCtx != nil:
         let wrapped = probeGssCtx.wrapToken(req, confidential = false)
         var msg = ""
         msg.addU32Be(wrapped.len.uint32)
         msg.add wrapped
-        await socket.send(msg)
+        return await withTimeout(socket.send(msg), timeoutMs)
       else:
-        await socket.send(req)
+        return await withTimeout(socket.send(req), timeoutMs)
 
     proc splitLdapPdus(data: string): seq[string] =
       var pos = 0
@@ -3367,8 +3496,7 @@ proc probeLdap*(host: string; port, timeoutMs: int;
         "serverName", "ldapServiceName", "supportedSASLMechanisms"]
       let rootReq = buildSearchRequest("", 0, filterPresent("objectClass"),
         rootAttrs, sizeLimit = 1, messageId = messageId)
-      await gssSend(rootReq)
-      let rootMessages = await gssRecvAll()
+      let rootMessages = if await gssSend(rootReq): await gssRecvAll() else: @[]
       for raw in rootMessages:
         let m = parseLdapMessage(raw)
         if m.op != 0x64: continue
@@ -3404,8 +3532,7 @@ proc probeLdap*(host: string; port, timeoutMs: int;
     inc messageId
     let sidReq = buildSearchRequest(baseDn, 0, filterPresent("objectClass"),
       @["objectSid"], sizeLimit = 1, messageId = messageId)
-    await gssSend(sidReq)
-    let sidMessages = await gssRecvAll()
+    let sidMessages = if await gssSend(sidReq): await gssRecvAll() else: @[]
     for raw in sidMessages:
       let m = parseLdapMessage(raw)
       if m.op != 0x64: continue
@@ -3418,8 +3545,7 @@ proc probeLdap*(host: string; port, timeoutMs: int;
       inc messageId
       let req = buildSearchRequest(baseDn, 2, filter, attrs,
         sizeLimit = limit, messageId = messageId)
-      await gssSend(req)
-      let messages = await gssRecvAll()
+      let messages = if await gssSend(req): await gssRecvAll() else: @[]
       for raw in messages:
         let m = parseLdapMessage(raw)
         if m.op != 0x64: continue
@@ -3500,8 +3626,7 @@ proc probeLdap*(host: string; port, timeoutMs: int;
       inc messageId
       let req = buildSearchRequest(searchBase, scope, filter, attrs,
         sizeLimit = limit, messageId = messageId)
-      await gssSend(req)
-      let messages = await gssRecvAll()
+      let messages = if await gssSend(req): await gssRecvAll() else: @[]
       for raw in messages:
         let m = parseLdapMessage(raw)
         if m.op != 0x64: continue
@@ -3596,11 +3721,11 @@ proc probeLdap*(host: string; port, timeoutMs: int;
         filterEquality("isDeleted", "TRUE"),
         @["cn", "lastKnownParent", "objectClass", "whenChanged", "isDeleted", "distinguishedName"],
         buildShowDeletedControl(), sizeLimit = perQueryLimit, messageId = messageId)
-      await gssSend(deletedReq)
-      for raw in await gssRecvAll():
-        let m = parseLdapMessage(raw)
-        if m.op != 0x64: continue
-        result.deleted.add parseSearchEntry(m.body)
+      if await gssSend(deletedReq):
+        for raw in await gssRecvAll():
+          let m = parseLdapMessage(raw)
+          if m.op != 0x64: continue
+          result.deleted.add parseSearchEntry(m.body)
 
     if queries.locked:
       result.locked = await runQueryAt(baseDn,

@@ -267,6 +267,7 @@ type
     ldapSchannel: bool
     ldapSetPassword: bool
     ldapNewPass: string
+    ldapNoAutoTls: bool
     ldapDeleteKind: string
     ldapLdifOutput: bool
     ldapNestedGroups: bool
@@ -699,6 +700,7 @@ ATTACK SHORTCUTS
   --enable --user <name>
   --disable --user <name>
   --set-password --user <name> --new-pass <pass> --ldaps
+  --set-password --user <name> --new-pass <pass> --no-ldaps  (force plaintext LDAP + NTLM-sealed write; requires -p or -H)
 
 DELETE / BATCH
   --delete --dn <dn>
@@ -711,6 +713,7 @@ DELETE / BATCH
 
 PROTOCOL TUNING
   --ldaps              Use LDAPS (port 636)
+  --no-ldaps           Keep --set-password on plaintext LDAP (port 389, NTLM-sealed) instead of the default auto-switch to LDAPS
   --gc                 Use Global Catalog (3268, or 3269 with --ldaps)
   --port <n>           Explicit LDAP port
   --proxy <url>        SOCKS5 proxy, e.g. socks5://127.0.0.1:1080
@@ -2039,7 +2042,7 @@ proc enrichScanResult(item: var ProbeResult; config: CliConfig) =
           else: "Microsoft Windows SMB"
     of 389, 3268:
       let probe = waitFor ldapclient.probeLdap(item.host, item.port,
-        config.timeoutMs)
+        config.timeoutMs, useSsl = config.useSsl)
       if probe.speaksLdap:
         item.service = if item.port == 3268: "ldap-gc" else: "ldap"
         var domain = ""
@@ -2277,7 +2280,7 @@ proc parseCli(): CliConfig =
       "groups", "pass-pol", "loggedon-users", "sessions", "disks", "rid-brute", "local-admins",
       "computers", "asreproast", "kerberoast", "trusts", "gpos", "dcs",
       "admins", "dns", "open", "help", "version", "debug-probe", "udp", "no-color", "F",
-      "Pn", "oG", "oC", "oX", "shell", "cli", "ldaps", "gc", "anonymous", "modify",
+      "Pn", "oG", "oC", "oX", "shell", "cli", "ldaps", "no-ldaps", "gc", "anonymous", "modify",
       "make-dadmin", "make-kerberoast", "make-asreproast", "set-rbcd",
       "shadow-creds", "get-laps", "enable", "disable", "set-password", "set-owner", "set",
       "remove-ace", "delete-user", "delete-computer", "delete-group", "delete",
@@ -2566,6 +2569,8 @@ proc parseCli(): CliConfig =
       of "ldaps":
         result.useSsl = true
         if result.port == 0: result.port = 636
+      of "no-ldaps":
+        result.ldapNoAutoTls = true
       of "gc":
         if result.port == 0: result.port = if result.useSsl: 3269 else: 3268
       of "anonymous":
@@ -3227,6 +3232,7 @@ proc parseCli(): CliConfig =
       raise newException(ValueError, "--schannel requires --cert <pem> and --key <pem>")
 
   if result.protocol == "ldap" and not result.useSsl and not result.kerberos and result.port == 389 and
+      not result.ldapNoAutoTls and
       result.ntlmHash.len == 0 and
       result.ldapNewPass.len > 0 and
       result.ldapCreateKind notin ["user", "computer"] and
@@ -5436,18 +5442,27 @@ proc collectBloodhoundAclMap(host: string; config: CliConfig; baseDn, domainName
     if entry.dn.len > 0 and not bloodhoundLegacyFilteredContainer(entry.dn):
       targets.add (entry.dn, "container", false)
   var seen: Table[string, bool]
+  var orderedDns: seq[string]
+  var metaByDn: Table[string, tuple[entryType: string; hasLaps: bool]]
   for target in targets:
     let key = dnKey(target.dn)
     if key.len == 0 or key in seen:
       continue
     seen[key] = true
-    let acl = await ldapclient.aclForObject(
-      host, config.port, max(config.timeoutMs, 5000),
-      config.username, config.password, config.ntlmHash, config.domain,
-      target.dn, kerberos=config.kerberos)
+    orderedDns.add target.dn
+    metaByDn[target.dn] = (target.entryType, target.hasLaps)
+  let aclMap = await ldapclient.aclMapForDns(
+    host, config.port, max(config.timeoutMs, 5000),
+    config.username, config.password, config.ntlmHash, config.domain,
+    orderedDns, kerberos=config.kerberos, useSsl = config.useSsl)
+  for dn in orderedDns:
+    if not aclMap.hasKey(dn):
+      continue
+    let acl = aclMap[dn]
     if acl.success:
-      result[key] = bloodhoundAces(acl, domainName, target.entryType,
-        target.hasLaps, principalTypes)
+      let meta = metaByDn[dn]
+      result[dnKey(dn)] = bloodhoundAces(acl, domainName, meta.entryType,
+        meta.hasLaps, principalTypes)
 
 proc randomComputerPassword(): string =
   const Alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#%^*-_=+"
@@ -5491,7 +5506,7 @@ proc resolveWriteBaseDn(host: string; config: CliConfig): Future[string] {.async
   let probe = await ldapclient.probeLdap(host, config.port, max(config.timeoutMs, 5000),
     config.username, config.password, config.domain, config.ntlmHash,
     ldapclient.LdapQueryOptions(rootDse: true, limit: 1),
-    kerberos=config.kerberos)
+    kerberos=config.kerberos, useSsl = config.useSsl)
   if probe.defaultNamingContext.len > 0:
     return probe.defaultNamingContext
   return cliBaseDn(domain)
@@ -5500,7 +5515,7 @@ proc resolveConfigDn(host: string; config: CliConfig): Future[string] {.async.} 
   let probe = await ldapclient.probeLdap(host, config.port, max(config.timeoutMs, 5000),
     config.username, config.password, config.domain, config.ntlmHash,
     ldapclient.LdapQueryOptions(rootDse: true, limit: 1),
-    kerberos=config.kerberos)
+    kerberos=config.kerberos, useSsl = config.useSsl)
   if probe.configurationNamingContext.len > 0:
     return probe.configurationNamingContext
   let baseDn = await resolveWriteBaseDn(host, config)
@@ -5839,7 +5854,7 @@ proc ldapLapsSchemaJson(host: string; config: CliConfig): Future[JsonNode] {.asy
   let probe = await ldapclient.probeLdap(host, config.port, max(config.timeoutMs, 5000),
     config.username, config.password, config.domain, config.ntlmHash,
     ldapclient.LdapQueryOptions(rootDse: true, schema: true, customFilter: filter,
-      customAttrs: @["lDAPDisplayName", "cn", "attributeID", "searchFlags"]))
+      customAttrs: @["lDAPDisplayName", "cn", "attributeID", "searchFlags"]), useSsl = config.useSsl)
   var attrs = newJArray()
   var names: seq[string]
   for entry in probe.schema:
@@ -6114,7 +6129,7 @@ proc ldapAdcsJson(host: string; config: CliConfig): Future[JsonNode] {.async.} =
     config.username, config.password, config.domain, config.ntlmHash,
     ldapclient.LdapQueryOptions(rootDse: true, config: true,
       customFilter: filter, customAttrs: attrs, limit: config.queryLimit),
-    kerberos = config.kerberos)
+    kerberos = config.kerberos, useSsl = config.useSsl)
   var cas = newJArray()
   var templates = newJArray()
   var authorities = newJArray()
@@ -6454,7 +6469,7 @@ proc pemWrap(label, raw: string): string
 proc writePkcs12FromPemFiles(certPath, keyPath, pfxPath, password: string): bool
 proc fetchAdcsCaDer(host: string; port: int; timeoutMs: int;
                     username, password, domain, ntlmHash, caName: string;
-                    kerberos: bool): Future[string] {.async.}
+                    kerberos: bool; useSsl = false): Future[string] {.async.}
 proc generateAdcsCsr(config: CliConfig; includeRequestExtensions = true): tuple[keyPath, csrPath, subject, csrDer: string; ok: bool; output: string]
 
 type
@@ -6874,7 +6889,7 @@ proc ldapAdcsRpcRequestJson(host: string; config: CliConfig): Future[JsonNode] {
       pfxOk = writePkcs12FromPemFiles(certPath, keyPath, pfxPath, "")
     let caDer = await fetchAdcsCaDer(host, if config.port > 0: config.port else: 389,
       max(config.timeoutMs, 5000), config.username, config.password,
-      config.domain, config.ntlmHash, caAuthority, config.kerberos)
+      config.domain, config.ntlmHash, caAuthority, config.kerberos, config.useSsl)
     if caDer.len > 0:
       caPemPath = artifactPrefix & ".ca.pem"
       writeFile(caPemPath, pemWrap("CERTIFICATE", caDer))
@@ -7108,7 +7123,7 @@ proc ldapAdcsRequestJson(host: string; config: CliConfig): Future[JsonNode] {.as
       pfxOk = writePkcs12FromPemFiles(certPath, csr.keyPath, pfxPath, "")
       let caDer = await fetchAdcsCaDer(host, if config.port > 0: config.port else: 389,
         max(config.timeoutMs, 5000), config.username, config.password,
-        config.domain, config.ntlmHash, config.ldapAdcsCa, config.kerberos)
+        config.domain, config.ntlmHash, config.ldapAdcsCa, config.kerberos, config.useSsl)
       if caDer.len > 0:
         caPemPath = artifactPrefix & ".ca.pem"
         writeFile(caPemPath, pemWrap("CERTIFICATE", caDer))
@@ -7263,7 +7278,7 @@ proc adcsCertIdentityDiagnostics(config: CliConfig): JsonNode =
 
 proc fetchAdcsCaDer(host: string; port: int; timeoutMs: int;
                     username, password, domain, ntlmHash, caName: string;
-                    kerberos: bool): Future[string] {.async.} =
+                    kerberos: bool; useSsl = false): Future[string] {.async.} =
   let caFilter =
     if caName.len > 0:
       "(&(objectClass=certificationAuthority)(cn=" & caName & "))"
@@ -7278,7 +7293,7 @@ proc fetchAdcsCaDer(host: string; port: int; timeoutMs: int;
       customAttrs: @["cn", "cACertificate"],
       limit: 10
     ),
-    kerberos=kerberos)
+    kerberos=kerberos, useSsl = useSsl)
   for entry in caProbe.config:
     if "cACertificate" in entry.attrs and entry.attrs["cACertificate"].len > 0:
       return entry.attrs["cACertificate"][0]
@@ -7288,7 +7303,7 @@ proc preparePkinitConfig(host, principal: string; config: CliConfig;
   let port = if config.port > 0: config.port else: 389
   let probe = await ldapclient.probeLdap(host, port, max(config.timeoutMs, 5000),
     config.username, config.password, config.domain, config.ntlmHash,
-    ldapclient.LdapQueryOptions(rootDse: true), kerberos=config.kerberos)
+    ldapclient.LdapQueryOptions(rootDse: true), kerberos=config.kerberos, useSsl = config.useSsl)
   let realm =
     if principal.contains("@"): principal.split("@", 1)[1].toUpperAscii()
     elif config.domain.len > 0: config.domain.toUpperAscii()
@@ -7311,7 +7326,7 @@ proc preparePkinitConfig(host, principal: string; config: CliConfig;
   if caPemPath.len == 0:
     let caDer = await fetchAdcsCaDer(host, port, max(config.timeoutMs, 5000),
       config.username, config.password, config.domain, config.ntlmHash,
-      config.ldapAdcsCa, config.kerberos)
+      config.ldapAdcsCa, config.kerberos, config.useSsl)
     if caDer.len == 0 and (config.ldapAdcsCa.len > 0 or extraAnchors.len == 0):
       raise newException(ValueError, "could not fetch ADCS CA certificate from LDAP")
     if caDer.len > 0:
@@ -8030,7 +8045,7 @@ proc ldapMsLapsDecryptJson(host: string; config: CliConfig): Future[JsonNode] {.
   let r = await ldapclient.lapsForComputer(
     host, config.port, max(config.timeoutMs, 5000),
     config.username, config.password, config.ntlmHash, config.domain,
-    config.computerName, kerberos=config.kerberos)
+    config.computerName, kerberos=config.kerberos, useSsl = config.useSsl)
   var node = ldapLapsJson(r)
   node["operation"] = %"decrypt-mslaps"
   let blob =
@@ -8106,7 +8121,7 @@ proc ldapGmsaJson(host: string; config: CliConfig): Future[JsonNode] {.async.} =
         "msDS-ManagedPassword", "msDS-ManagedPasswordId",
         "msDS-ManagedPasswordInterval", "msDS-GroupMSAMembership"],
       limit: if account.len == 0: (if config.queryLimit > 0: config.queryLimit else: 1000) else: 5),
-    kerberos=config.kerberos)
+    kerberos=config.kerberos, useSsl = config.useSsl)
   var entries = newJArray()
   for entry in probe.custom:
     var item = ldapEntryJson(entry)
@@ -8176,7 +8191,7 @@ proc ldapDnsRecordJson(host: string; config: CliConfig): Future[JsonNode] {.asyn
   var node = ldapWriteResultJson(await ldapclient.applyLdapActions(
     host, config.port, max(config.timeoutMs, 5000),
     config.username, config.password, config.ntlmHash, config.domain, actions,
-    kerberos=config.kerberos))
+    kerberos=config.kerberos, useSsl = config.useSsl))
   node["operation"] = %op
   node["zone"] = %config.ldapDnsZone
   node["record"] = %config.ldapDnsRecord
@@ -8208,7 +8223,7 @@ proc ldapAdcsTemplateModifyJson(host: string; config: CliConfig): Future[JsonNod
     host, config.port, max(config.timeoutMs, 5000),
     config.username, config.password, config.ntlmHash, config.domain,
     @[ldapclient.LdapWriteAction(kind: ldapclient.lwModify, dn: targetDn, mods: mods)],
-    kerberos=config.kerberos))
+    kerberos=config.kerberos, useSsl = config.useSsl))
   node["operation"] = %"adcs-template"
   node["template_dn"] = %targetDn
   return node
@@ -8316,7 +8331,7 @@ proc ldapAclSpecsModifyJson(host: string; config: CliConfig; target: string): Fu
       config.username, config.password, config.ntlmHash, config.domain,
       target, config.ldapAclPrincipal, spec.rights, config.ldapAclAdd,
       config.ldapAclDeny, config.ldapAclAceFlags, spec.objectType,
-      spec.inheritedObjectType, config.ldapAclExact, kerberos=config.kerberos)
+      spec.inheritedObjectType, config.ldapAclExact, kerberos=config.kerberos, useSsl = config.useSsl)
     var node = ldapAclModifyJson(r)
     node["template"] = %spec.label
     items.add node
@@ -8369,7 +8384,7 @@ proc gpoDelegateJson(host: string; config: CliConfig): Future[JsonNode] {.async.
       "message": "dry-run only; no LDAP writes sent"}
   let info = await ldapclient.gpoInfo(host, config.port, max(config.timeoutMs, 5000),
     config.username, config.password, config.ntlmHash, config.domain, gpo,
-    kerberos=config.kerberos)
+    kerberos=config.kerberos, useSsl = config.useSsl)
   if not info.success:
     return %*{"protocol": "ldap", "operation": "gpo-delegate", "host": host,
       "success": false, "authenticated": info.authenticated, "gpo": gpo,
@@ -8385,7 +8400,7 @@ proc gpoDelegateJson(host: string; config: CliConfig): Future[JsonNode] {.async.
       config.username, config.password, config.ntlmHash, config.domain,
       info.dn, config.ldapAclPrincipal, spec.rights, addAce,
       config.ldapAclDeny, config.ldapAclAceFlags, spec.objectType,
-      spec.inheritedObjectType, config.ldapAclExact, kerberos=config.kerberos)
+      spec.inheritedObjectType, config.ldapAclExact, kerberos=config.kerberos, useSsl = config.useSsl)
     var node = ldapAclModifyJson(r)
     node["template"] = %spec.label
     items.add node
@@ -8466,7 +8481,7 @@ proc gpoCreateJson(host: string; config: CliConfig): Future[JsonNode] {.async.} 
       ccache: config.ccachePath, krb5Config: config.krb5ConfigPath)
     let probe = await ldapclient.probeLdap(host, config.port, max(config.timeoutMs, 5000),
       config.username, config.password, config.domain, config.ntlmHash,
-      ldapclient.LdapQueryOptions(rootDse: true), kerberos=config.kerberos)
+      ldapclient.LdapQueryOptions(rootDse: true), kerberos=config.kerberos, useSsl = config.useSsl)
     if not probe.authenticated:
       return %*{"protocol": "ldap", "operation": "gpo-create", "host": host,
         "success": false, "authenticated": false, "message": probe.bindDiagnostic}
@@ -8489,7 +8504,7 @@ proc gpoCreateJson(host: string; config: CliConfig): Future[JsonNode] {.async.} 
       host, config.port, max(config.timeoutMs, 5000),
       config.username, config.password, config.ntlmHash, config.domain,
       @[ldapclient.LdapWriteAction(kind: ldapclient.lwAdd, dn: dn, attrs: attrs)],
-      kerberos=config.kerberos)
+      kerberos=config.kerberos, useSsl = config.useSsl)
     if not writeResult.success:
       return %*{"protocol": "ldap", "operation": "gpo-create", "host": host,
         "success": false, "guid": guid, "dn": dn,
@@ -8581,7 +8596,7 @@ proc bumpGpoVersion(host: string; config: CliConfig; info: ldapclient.LdapGpoInf
       config.username, config.password, config.ntlmHash, config.domain, info.dn,
       @[ldapclient.LdapModification(op: ldapclient.lmoReplace,
         attr: "versionNumber", values: @[$nextVersion])],
-      kerberos=config.kerberos)
+      kerberos=config.kerberos, useSsl = config.useSsl)
     ldapOk = wr.success
     ldapMessage = wr.message
   return %*{"old_version": info.versionNumber, "new_version": nextVersion,
@@ -8613,7 +8628,7 @@ proc gpoStartupScriptJson(host: string; config: CliConfig): Future[JsonNode] {.a
         "message": "dry-run only; no SMB or LDAP writes sent"}
     let info = await ldapclient.gpoInfo(host, config.port, max(config.timeoutMs, 5000),
       config.username, config.password, config.ntlmHash, config.domain, gpo,
-      kerberos=config.kerberos)
+      kerberos=config.kerberos, useSsl = config.useSsl)
     if not info.success:
       return %*{"protocol": "ldap", "operation": "gpo-startup", "host": host,
         "success": false, "authenticated": info.authenticated, "message": info.message}
@@ -8728,7 +8743,7 @@ proc gpoScheduledTaskJson(host: string; config: CliConfig): Future[JsonNode] {.a
 """
     let info = await ldapclient.gpoInfo(host, config.port, max(config.timeoutMs, 5000),
       config.username, config.password, config.ntlmHash, config.domain, gpo,
-      kerberos=config.kerberos)
+      kerberos=config.kerberos, useSsl = config.useSsl)
     if not info.success:
       return %*{"protocol": "ldap", "operation": "gpo-schtask", "host": host,
         "success": false, "authenticated": info.authenticated, "message": info.message}
@@ -8789,7 +8804,7 @@ proc gpoSysvolPutJson(host: string; config: CliConfig): Future[JsonNode] {.async
         "message": "dry-run only; no SMB or LDAP writes sent"}
     let info = await ldapclient.gpoInfo(host, config.port, max(config.timeoutMs, 5000),
       config.username, config.password, config.ntlmHash, config.domain, gpo,
-      kerberos=config.kerberos)
+      kerberos=config.kerberos, useSsl = config.useSsl)
     if not info.success:
       return %*{"protocol": "ldap", "operation": "gpo-put", "host": host,
         "port": config.port, "success": false, "authenticated": info.authenticated,
@@ -8843,7 +8858,7 @@ proc gpoSysvolManageJson(host: string; config: CliConfig; operation, remoteArg: 
         "success": false, "message": "--gpo " & operation & " requires --name <gpo>"}
     let info = await ldapclient.gpoInfo(host, config.port, max(config.timeoutMs, 5000),
       config.username, config.password, config.ntlmHash, config.domain, gpo,
-      kerberos=config.kerberos)
+      kerberos=config.kerberos, useSsl = config.useSsl)
     if not info.success:
       return %*{"protocol": "ldap", "operation": operation, "host": host,
         "success": false, "authenticated": info.authenticated, "message": info.message}
@@ -9768,7 +9783,7 @@ proc addComputerProbeOne(host: string; config: CliConfig): Future[JsonNode] {.as
     config.username, config.password, config.ntlmHash, config.domain,
     config.computerName, computerPass, config.computerOu,
     config.computerDnsHost
-  )
+  , useSsl = config.useSsl)
   result = %*{
     "protocol": "addcomputer",
     "method": "ldap",
@@ -9838,7 +9853,7 @@ proc ldapProbeOne(host: string; config: CliConfig): Future[JsonNode] {.async.} =
   if config.ldapSetRbcd:
     let r = await ldapclient.setRbcd(host, config.port, max(config.timeoutMs, 5000),
       config.username, config.password, config.ntlmHash, config.domain,
-      config.ldapFrom, config.ldapTo, kerberos=config.kerberos)
+      config.ldapFrom, config.ldapTo, kerberos=config.kerberos, useSsl = config.useSsl)
     return %*{
       "protocol": "ldap",
       "operation": "set-rbcd",
@@ -9863,12 +9878,12 @@ proc ldapProbeOne(host: string; config: CliConfig): Future[JsonNode] {.async.} =
     return ldapNestedGroupsJson(await ldapclient.nestedGroupsForAccount(
       host, config.port, max(config.timeoutMs, 5000),
       config.username, config.password, config.ntlmHash, config.domain, target,
-      kerberos=config.kerberos))
+      kerberos=config.kerberos, useSsl = config.useSsl))
   if config.ldapGetLaps:
     return ldapLapsJson(await ldapclient.lapsForComputer(
       host, config.port, max(config.timeoutMs, 5000),
       config.username, config.password, config.ntlmHash, config.domain,
-      config.computerName, kerberos=config.kerberos))
+      config.computerName, kerberos=config.kerberos, useSsl = config.useSsl))
   if config.ldapLapsSchema:
     return await ldapLapsSchemaJson(host, config)
   if config.ldapDecryptMsLaps:
@@ -9907,7 +9922,7 @@ proc ldapProbeOne(host: string; config: CliConfig): Future[JsonNode] {.async.} =
     let wr = await ldapclient.moveObject(
       host, config.port, max(config.timeoutMs, 5000),
       config.username, config.password, config.ntlmHash, config.domain,
-      moveSrc, config.ldapMoveTo, kerberos=config.kerberos)
+      moveSrc, config.ldapMoveTo, kerberos=config.kerberos, useSsl = config.useSsl)
     if wr.success:
       appendRollbackRecord(config, %*{
         "operation": "move",
@@ -9921,7 +9936,7 @@ proc ldapProbeOne(host: string; config: CliConfig): Future[JsonNode] {.async.} =
       host, config.port, max(config.timeoutMs, 5000),
       config.username, config.password, config.ntlmHash, config.domain,
       config.ldapDeleteDn, config.ldapName, config.ldapRestoreTo, config.ldapNewName,
-      kerberos=config.kerberos))
+      kerberos=config.kerberos, useSsl = config.useSsl))
   if config.ldapAddMember or config.ldapRemoveMember:
     let member = if config.ldapUser.len > 0: config.ldapUser else: config.ldapName
     if config.ldapGroup.len == 0 or member.len == 0:
@@ -9936,7 +9951,7 @@ proc ldapProbeOne(host: string; config: CliConfig): Future[JsonNode] {.async.} =
     let wr = await ldapclient.modifyGroupMember(
       host, config.port, max(config.timeoutMs, 5000),
       config.username, config.password, config.ntlmHash, config.domain,
-      config.ldapGroup, member, config.ldapRemoveMember, kerberos=config.kerberos)
+      config.ldapGroup, member, config.ldapRemoveMember, kerberos=config.kerberos, useSsl = config.useSsl)
     if wr.success:
       appendRollbackRecord(config, %*{
         "operation": if config.ldapRemoveMember: "remove-member" else: "add-member",
@@ -9965,7 +9980,7 @@ proc ldapProbeOne(host: string; config: CliConfig): Future[JsonNode] {.async.} =
     return ldapAclModifyJson(await ldapclient.setOwnerForObject(
       host, config.port, max(config.timeoutMs, 5000),
       config.username, config.password, config.ntlmHash, config.domain,
-      target, config.ldapOwner, kerberos=config.kerberos))
+      target, config.ldapOwner, kerberos=config.kerberos, useSsl = config.useSsl))
   if config.ldapAcl and (config.ldapAclAdd or config.ldapAclRemove):
     let target =
       if config.ldapModifyDn.len > 0: config.ldapModifyDn
@@ -9991,7 +10006,7 @@ proc ldapProbeOne(host: string; config: CliConfig): Future[JsonNode] {.async.} =
     return ldapAclJson(await ldapclient.aclForObject(
       host, config.port, max(config.timeoutMs, 5000),
       config.username, config.password, config.ntlmHash, config.domain, target,
-      kerberos=config.kerberos))
+      kerberos=config.kerberos, useSsl = config.useSsl))
   if config.ldapMakeDadmin:
     let user = if config.ldapUser.len > 0: config.ldapUser else: config.ldapName
     if config.dryRun:
@@ -10002,7 +10017,7 @@ proc ldapProbeOne(host: string; config: CliConfig): Future[JsonNode] {.async.} =
     let wr = await ldapclient.addDomainAdminsMember(
       host, config.port, max(config.timeoutMs, 5000),
       config.username, config.password, config.ntlmHash, config.domain, user,
-      kerberos=config.kerberos)
+      kerberos=config.kerberos, useSsl = config.useSsl)
     if wr.success:
       appendRollbackRecord(config, %*{
         "operation": "make-dadmin", "rollback_operation": "remove-member",
@@ -10023,7 +10038,7 @@ proc ldapProbeOne(host: string; config: CliConfig): Future[JsonNode] {.async.} =
     let wr = await ldapclient.replaceAccountAttributeValue(
       host, config.port, max(config.timeoutMs, 5000),
       config.username, config.password, config.ntlmHash, config.domain,
-      account, "scriptPath", config.ldapScriptPath, kerberos=config.kerberos)
+      account, "scriptPath", config.ldapScriptPath, kerberos=config.kerberos, useSsl = config.useSsl)
     var node = ldapWriteResultJson(wr)
     node["operation"] = %"set-scriptpath"
     node["account"] = %account
@@ -10044,7 +10059,7 @@ proc ldapProbeOne(host: string; config: CliConfig): Future[JsonNode] {.async.} =
     let wr = await ldapclient.setAccountSpn(
       host, config.port, max(config.timeoutMs, 5000),
       config.username, config.password, config.ntlmHash, config.domain,
-      config.ldapUser, config.ldapSpn, kerberos=config.kerberos)
+      config.ldapUser, config.ldapSpn, kerberos=config.kerberos, useSsl = config.useSsl)
     if wr.success:
       appendRollbackRecord(config, %*{
         "operation": "make-kerberoast", "rollback_operation": "delete-spn-value",
@@ -10068,7 +10083,7 @@ proc ldapProbeOne(host: string; config: CliConfig): Future[JsonNode] {.async.} =
       host, config.port, max(config.timeoutMs, 5000),
       config.username, config.password, config.ntlmHash, config.domain,
       account, "altSecurityIdentities", config.ldapCertMapping,
-      deleteValue=config.ldapCertMapRemove, kerberos=config.kerberos)
+      deleteValue=config.ldapCertMapRemove, kerberos=config.kerberos, useSsl = config.useSsl)
     var node = ldapWriteResultJson(wr)
     node["operation"] = %"cert-map"
     node["account"] = %account
@@ -10121,7 +10136,7 @@ proc ldapProbeOne(host: string; config: CliConfig): Future[JsonNode] {.async.} =
       host, config.port, max(config.timeoutMs, 5000),
       config.username, config.password, config.ntlmHash, config.domain,
       gpo, config.ldapGpoTarget, config.ldapGpoUnlink.len > 0,
-      kerberos=config.kerberos)
+      kerberos=config.kerberos, useSsl = config.useSsl)
     if wr.success:
       appendRollbackRecord(config, %*{
         "operation": if config.ldapGpoUnlink.len > 0: "gpo-unlink" else: "gpo-link",
@@ -10154,19 +10169,19 @@ proc ldapProbeOne(host: string; config: CliConfig): Future[JsonNode] {.async.} =
     return ldapWriteResultJson(await ldapclient.modifyGpoObject(
       host, config.port, max(config.timeoutMs, 5000),
       config.username, config.password, config.ntlmHash, config.domain, gpo, mods,
-      kerberos=config.kerberos))
+      kerberos=config.kerberos, useSsl = config.useSsl))
   if config.ldapEnableFlag:
     return ldapWriteResultJson(await ldapclient.setUserEnabled(
       host, config.port, max(config.timeoutMs, 5000),
       config.username, config.password, config.ntlmHash, config.domain,
       (if config.ldapEnableUser.len > 0: config.ldapEnableUser else: config.ldapUser), true,
-      kerberos=config.kerberos))
+      kerberos=config.kerberos, useSsl = config.useSsl))
   if config.ldapDisableFlag:
     return ldapWriteResultJson(await ldapclient.setUserEnabled(
       host, config.port, max(config.timeoutMs, 5000),
       config.username, config.password, config.ntlmHash, config.domain,
       (if config.ldapDisableUser.len > 0: config.ldapDisableUser else: config.ldapUser), false,
-      kerberos=config.kerberos))
+      kerberos=config.kerberos, useSsl = config.useSsl))
   if config.ldapShadowCreds:
     let target = if config.ldapUser.len > 0: config.ldapUser else: config.ldapName
     if target.len == 0:
@@ -10198,7 +10213,7 @@ proc ldapProbeOne(host: string; config: CliConfig): Future[JsonNode] {.async.} =
       host, config.port, max(config.timeoutMs, 5000),
       config.username, config.password, config.ntlmHash, config.domain,
       target, "msDS-KeyCredentialLink", keyCredential, kerberos=config.kerberos,
-      replace=true))
+      replace=true, useSsl = config.useSsl))
     node["operation"] = %"shadow-creds"
     node["cert"] = %certFile
     if generatedKey.len > 0:
@@ -10273,7 +10288,7 @@ proc ldapProbeOne(host: string; config: CliConfig): Future[JsonNode] {.async.} =
         host, config.port, max(config.timeoutMs, 5000),
         config.username, config.password, config.ntlmHash, config.domain,
         config.ldapUser, "unicodePwd", ldapclient.encodeAdPassword(config.ldapNewPass),
-        kerberos=config.kerberos))
+        kerberos=config.kerberos, useSsl = config.useSsl))
     let dn =
       if config.ldapModifyDn.len > 0: config.ldapModifyDn
       else: raise newException(ValueError, "--set-password requires --user or --dn")
@@ -10321,7 +10336,7 @@ proc ldapProbeOne(host: string; config: CliConfig): Future[JsonNode] {.async.} =
     let writeResult = await ldapclient.applyLdapActions(
       host, writePort, max(config.timeoutMs, 5000),
       config.username, config.password, config.ntlmHash, config.domain, actions,
-      kerberos=config.kerberos)
+      kerberos=config.kerberos, useSsl = config.useSsl)
     var node = ldapWriteResultJson(writeResult)
     if config.ldapCreateKind == "dmsa":
       node["operation"] = %"bad-successor"
@@ -10337,7 +10352,7 @@ proc ldapProbeOne(host: string; config: CliConfig): Future[JsonNode] {.async.} =
         let targetResult = await ldapclient.applyLdapActions(
           host, writePort, max(config.timeoutMs, 5000),
           config.username, config.password, config.ntlmHash, config.domain,
-          dmsaTargetActions, kerberos=config.kerberos)
+          dmsaTargetActions, kerberos=config.kerberos, useSsl = config.useSsl)
         node["target_modified"] = %targetResult.success
       let sourceCcache = if config.ccachePath.len > 0: config.ccachePath
                          elif existsEnv("KRB5CCNAME"): getEnv("KRB5CCNAME")
@@ -10368,7 +10383,7 @@ proc ldapProbeOne(host: string; config: CliConfig): Future[JsonNode] {.async.} =
         host, config.port, max(config.timeoutMs, 5000),
         config.ldapName, config.ldapNewPass, verifyDomain, "",
         ldapclient.LdapQueryOptions(rootDse: false),
-        kerberos=false)
+        kerberos=false, useSsl = config.useSsl)
       node["credential_verified"] = %verifyProbe.authenticated
       node["credential"] = %(config.ldapName & ":" & config.ldapNewPass)
       node["items"].add %*{
@@ -10430,7 +10445,7 @@ proc ldapProbeOne(host: string; config: CliConfig): Future[JsonNode] {.async.} =
     config.username, config.password, config.domain, config.ntlmHash,
     queries, kerberos = config.kerberos, external = config.ldapSchannel,
     certFile = config.ldapCertFile, keyFile = config.ldapAdcsKey
-  )
+  , useSsl = config.useSsl)
   var usersArr = newJArray()
   for entry in probe.users: usersArr.add ldapEntryJson(entry)
   var groupsArr = newJArray()
@@ -10519,7 +10534,7 @@ proc ldapProbeOne(host: string; config: CliConfig): Future[JsonNode] {.async.} =
     if sam.len > 0 and (config.ldapPasswdNotReqdAttack or config.ldapPasswdNotReqd):
       let emptyProbe = await ldapclient.probeLdap(host, config.port,
         max(config.timeoutMs, 3000), sam, "", config.domain, "",
-        ldapclient.LdapQueryOptions(rootDse: false))
+        ldapclient.LdapQueryOptions(rootDse: false), useSsl = config.useSsl)
       node["empty_password"] = %emptyProbe.authenticated
     passwdNotReqdArr.add node
   var dontExpireArr = newJArray()
@@ -11979,7 +11994,7 @@ proc trustKeysJson(host: string; config: CliConfig): Future[JsonNode] {.async.} 
   let probe = await ldapclient.probeLdap(
     host, ldapPort, max(config.timeoutMs, 5000),
     config.username, config.password, config.domain, config.ntlmHash,
-    queries, kerberos = config.kerberos)
+    queries, kerberos = config.kerberos, useSsl = config.useSsl)
   var trustsArr = newJArray()
   for entry in probe.trusts:
     let flatName = firstAttr(entry, "flatName")
