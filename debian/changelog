@@ -1,3 +1,20 @@
+nimux (1.0.8) unstable; urgency=medium
+
+  * LDAP: fixed missing TLS handshake on several LDAPS read/write paths
+    that were binding in plaintext over port 636.
+  * LDAP: LDAPS detection now driven by --ldaps instead of a hardcoded
+    port check, so it works correctly on forwarded/non-standard ports.
+  * LDAP: BloodHound ACL collection now reuses a single connection
+    instead of reconnecting per object.
+  * LDAP: all socket writes now respect --timeout; previously a stalled
+    handshake or write could hang indefinitely.
+  * LDAP: fixed a bind-failure sentinel collision that could read a dead
+    connection as a successful bind.
+  * LDAP: added --no-ldaps to keep --set-password on plaintext LDAP with
+    NTLM-sealed writes when LDAPS is not reachable.
+
+ -- Chokri Hammedi <52697989+blue0x1@users.noreply.github.com>  Mon, 30 Nov 2026 12:00:00 +0300
+
 nimux (1.0.7) unstable; urgency=medium
 
   * BloodHound offline analysis (nimux bh): full chain annotations for
